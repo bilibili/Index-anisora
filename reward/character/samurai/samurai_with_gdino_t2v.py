@@ -4,6 +4,8 @@ import torch
 from transformers import AutoProcessor, AutoModelForZeroShotObjectDetection
 import cv2
 import argparse
+import subprocess
+from pathlib import Path
 import numpy as np
 from torchvision.transforms.functional import resize
 import torchvision.transforms as TT
@@ -90,7 +92,7 @@ def extract_frames(video_path, video_dir):
         frame_count += 1
     cap.release()
     
-def infer_groundino(video_path,video_save_dir,device,refresh_mask=1):
+def infer_groundino(video_path, video_save_dir, device, refresh_mask=1, image_path=None):
     video_name = os.path.basename(video_path).split('.')[0]
     video_dir = f"{video_save_dir}/{video_name}/frames"
     if not os.path.exists(video_dir):
@@ -110,17 +112,25 @@ def infer_groundino(video_path,video_save_dir,device,refresh_mask=1):
     grounding_model = AutoModelForZeroShotObjectDetection.from_pretrained(model_id).to(device)
     
     # load [first frame] from images/videos
-    image_path = video_path.replace('video','image').replace('.mp4','.png')
-    if os.path.exists(image_path):
-        frame = cv2.imread(image_path)
-    if frame is not None:
-        height, width = frame.shape[:2]
-        image = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)  
-        image = torch.tensor(image).unsqueeze(0).permute(0, 3, 1, 2)
-        cropped_frame = resize_for_rectangle_crop(image, (crop_height, crop_width), reshape_mode="center")
-        cropped_frame = np.array(cropped_frame.permute(1,2,0))  
-        image = Image.fromarray(cropped_frame)
-        cropped_frame = cv2.cvtColor(cropped_frame, cv2.COLOR_RGB2BGR)
+    if image_path is None:
+        legacy_image_path = video_path.replace('video', 'image').replace('.mp4', '.png')
+        if os.path.exists(legacy_image_path):
+            image_path = legacy_image_path
+    if image_path is None or not os.path.exists(image_path):
+        raise FileNotFoundError(
+            f"Reference image not found for video '{video_path}'. "
+            "Please provide the reference image path explicitly via image_path or --image_path."
+        )
+    frame = cv2.imread(str(image_path))
+    if frame is None:
+        raise ValueError(f"Failed to read reference image: {image_path}")
+    height, width = frame.shape[:2]
+    image = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)  
+    image = torch.tensor(image).unsqueeze(0).permute(0, 3, 1, 2)
+    cropped_frame = resize_for_rectangle_crop(image, (crop_height, crop_width), reshape_mode="center")
+    cropped_frame = np.array(cropped_frame.permute(1,2,0))  
+    image = Image.fromarray(cropped_frame)
+    cropped_frame = cv2.cvtColor(cropped_frame, cv2.COLOR_RGB2BGR)
         
     inputs = processor(images=image, text='character.', return_tensors="pt").to(device)
     with torch.no_grad():
@@ -142,7 +152,7 @@ def infer_groundino(video_path,video_save_dir,device,refresh_mask=1):
     os.makedirs(bboxes_dir,exist_ok=True)    
     person_idx = frame_idx = 0
     for person_idx, _bbx in enumerate(bboxes):
-        image = cropped_frame
+        image = cropped_frame.copy()
         cv2.rectangle(image, (round(_bbx[0]), round(_bbx[1])), (round(_bbx[2]), round(_bbx[3])), (0, 255, 0), 2)
         cv2.imwrite(os.path.join(bboxes_dir, f'{frame_idx:05d}_{person_idx:03d}.jpg'), image)
         with open(os.path.join(bboxes_dir, f'{frame_idx:05d}_{person_idx:03d}.txt'), 'w') as f:
@@ -153,13 +163,19 @@ def infer_groundino(video_path,video_save_dir,device,refresh_mask=1):
     # SAM 2 and track: |--Samurai--| [x, y, w, h] + video_dir/00***.jpg -> masks
     bboxes_names = [p for p in os.listdir(bboxes_dir) if p.endswith('.txt')]
     bboxes_names.sort(key=lambda p: int((os.path.splitext(p)[0]).split('_')[1]))
+    demo_script = Path(__file__).resolve().parent / "scripts" / "demo.py"
     for person_idx, bbox_name in enumerate(bboxes_names):
         mask_video_path = f"{video_save_dir}/{video_name}/masks"
         os.makedirs(mask_video_path, exist_ok=True)
         bbox_path = os.path.join(bboxes_dir, bbox_name)
         start_frame_idx = int(bbox_name.split('_')[0])
-        cmd = f'python character/samurai/scripts/demo.py --video_path {video_path} \
---txt_path {bbox_path} --video_output_path {mask_video_path}/person_{person_idx:03d}.mp4 --first_frame_idx {start_frame_idx} --refresh_mask {refresh_mask}'
-        os.system(cmd)
+        subprocess.run([
+            sys.executable, str(demo_script),
+            "--video_path", str(video_path),
+            "--txt_path", str(bbox_path),
+            "--video_output_path", f"{mask_video_path}/person_{person_idx:03d}.mp4",
+            "--first_frame_idx", str(start_frame_idx),
+            "--refresh_mask", str(refresh_mask),
+        ], check=True)
         print(f'mask saved in {mask_video_path}')
         refresh_mask = 0
