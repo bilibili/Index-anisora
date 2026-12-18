@@ -19,4 +19,5 @@ pip install importlib_metadata
 pip install mmcv==2.1.0
 pip install mmaction2 
 pip install mmengine
-cp src/drn/ /root/miniconda3/envs/AnimeReward/lib/python3.10/site-packages/mmaction/models/localizers/ -r
+MMACTION_LOCALIZERS_DIR="$(python -c 'import os, mmaction; print(os.path.join(os.path.dirname(mmaction.__file__), "models", "localizers"))')"
+cp -r src/drn/ "$MMACTION_LOCALIZERS_DIR/"
